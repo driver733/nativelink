@@ -1549,7 +1549,15 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         let error_handler = Box::pin(move |err| async move {
             let attempt = attempts_ref.fetch_add(1, Ordering::AcqRel);
             let delay = reconnect_delay(attempt);
-            error!(?err, attempt, delay_ms = delay.as_millis(), "Error");
+            // The first retry after a registered connection ended is the normal way a
+            // scheduler restart or an eviction goes (the scheduler is rolled, or a
+            // replica is replaced), so it is a warning. Only a retry after a failed
+            // one says the scheduler stays unreachable.
+            if attempt == 0 {
+                warn!(?err, attempt, delay_ms = delay.as_millis(), "Error");
+            } else {
+                error!(?err, attempt, delay_ms = delay.as_millis(), "Error");
+            }
             (sleep_fn_pin)(delay).await;
         });
 
@@ -1633,7 +1641,9 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                         err.append("Single-use worker disconnected after accepting its action")
                     );
                 }
-                error!(?err, "Worker disconnected from scheduler, reconnecting");
+                // Expected whenever the scheduler restarts or evicts this worker, and
+                // handled right here by connecting again: not an error.
+                warn!(?err, "Worker disconnected from scheduler, reconnecting");
                 (error_handler)(err).await; // Try to connect again.
             } else if self.config.single_use {
                 return Ok(());

@@ -1357,9 +1357,24 @@ async fn a_hung_keepalive_waits_for_the_scheduler_to_close_the_stream() -> Resul
     })
     .await
     .map_err(|_| make_err!(Code::DeadlineExceeded, "the worker did not reconnect"))?;
-    assert!(logs_contain(
-        "Worker disconnected from scheduler, reconnecting"
-    ));
+    // A scheduler that closes the stream (a restart, an eviction) is handled by connecting again:
+    // the worker warns once, on its first retry, and logs no error.
+    logs_assert(|lines: &[&str]| {
+        let handled: Vec<&&str> = lines
+            .iter()
+            .filter(|line| {
+                line.contains("Worker disconnected from scheduler, reconnecting")
+                    || line.contains("attempt=0")
+            })
+            .collect();
+        if handled.len() != 2 {
+            return Err(format!("expected the disconnect and the first retry, got {handled:?}"));
+        }
+        match handled.iter().find(|line| line.contains(" ERROR ")) {
+            Some(line) => Err(format!("logged as an error: {line}")),
+            None => Ok(()),
+        }
+    });
     Ok(())
 }
 

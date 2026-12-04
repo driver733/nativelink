@@ -24,7 +24,7 @@ use futures::TryFutureExt;
 use nativelink_error::{Code, Error, ResultExt};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasher;
-use nativelink_util::store_trait::{StoreKey, StoreLike};
+use nativelink_util::store_trait::{StoreDriver, StoreKey, StoreLike};
 use prost::Message;
 
 // NOTE(aaronmondal) From some local testing it looks like action cache items are rarely greater than
@@ -96,6 +96,14 @@ pub fn message_to_digest(
 }
 
 /// Takes a proto message and will serialize it and upload it to the provided store.
+///
+/// The key is the message's own digest, so a store that already holds it holds
+/// these exact bytes: nothing is written then. Workers upload the same output
+/// `Tree` and `Directory` messages again and again (identical outputs of
+/// concurrent actions), and a bucket such as GCS accepts about one write per
+/// second to one object, so unconditional writes of one digest failed with
+/// `429` once their retries ran out. A write that fails while the blob is
+/// there is no failure either: another uploader's write won.
 pub async fn serialize_and_upload_message<'a, T: Message>(
     message: &'a T,
     cas_store: Pin<&'a impl StoreLike>,
@@ -108,12 +116,29 @@ pub async fn serialize_and_upload_message<'a, T: Message>(
     // https://github.com/rust-lang/rust/issues/92096
     // or a smiliar issue if we try to use the non-store driver function, so we
     // are using the store driver function here.
-    cas_store
-        .as_store_driver_pin()
+    let cas_store = cas_store.as_store_driver_pin();
+    if holds(cas_store, digest).await {
+        return Ok(digest);
+    }
+    if let Err(err) = cas_store
         .update_oneshot(digest.into(), buffer.freeze())
         .await
-        .err_tip(|| "In serialize_and_upload_message")?;
+    {
+        if holds(cas_store, digest).await {
+            return Ok(digest);
+        }
+        return Err(err).err_tip(|| "In serialize_and_upload_message");
+    }
     Ok(digest)
+}
+
+/// Whether the store reports the blob. A failed check is a no, so the upload
+/// goes ahead and reports its own error.
+async fn holds(cas_store: Pin<&dyn StoreDriver>, digest: DigestInfo) -> bool {
+    cas_store
+        .has(digest.into())
+        .await
+        .is_ok_and(|size| size.is_some())
 }
 
 /// Computes a digest of a given buffer.
